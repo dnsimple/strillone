@@ -1,0 +1,127 @@
+---
+name: Security
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  schedule:
+    # Daily at 06:00 UTC. The schedule run targets the default branch and
+    # catches CVEs newly disclosed against already-pinned dependencies
+    # even when no code has changed.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    # issues: write lets the scheduled run open an alert issue regardless
+    # of the org-wide default token policy. Declaring any permission drops
+    # the rest to none, so contents: read is needed for checkout.
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: ".tool-versions"
+          cache: true
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Run govulncheck
+        run: |
+          set -o pipefail
+          govulncheck ./... 2>&1 | tee /tmp/govulncheck.txt
+      - name: Open issue on failure
+        if: failure() && github.event_name == 'schedule'
+        uses: actions/github-script@v9.0.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+
+            const title = 'govulncheck: vulnerabilities detected';
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const existing = issues.find((issue) => !issue.pull_request && issue.title.startsWith(title));
+            if (existing) {
+              core.info(`Issue #${existing.number} already open — skipping creation.`);
+              return;
+            }
+
+            // failure() also fires when a step before the scan fails (checkout,
+            // setup-go, install), in which case no output file exists.
+            const outputFile = '/tmp/govulncheck.txt';
+            let output = fs.existsSync(outputFile)
+              ? fs.readFileSync(outputFile, 'utf8').trim()
+              : '(no output captured — the workflow failed before govulncheck ran; see the failing run below)';
+
+            // Issue bodies are capped at 65536 characters; leave room for the template.
+            const maxOutput = 60000;
+            if (output.length > maxOutput) {
+              output = `${output.slice(0, maxOutput)}\n… (truncated — see the failing run for the full output)`;
+            }
+
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const date = new Date().toISOString().slice(0, 10);
+
+            const body = `## Security vulnerabilities detected
+
+            The daily \`govulncheck\` scan failed. Review the output below and open a fix PR.
+
+            ### govulncheck output
+
+            \`\`\`
+            ${output}
+            \`\`\`
+
+            ### Steps to resolve
+
+            1. Review the CVE IDs and call paths in the output above
+            2. **stdlib vuln:** bump the toolchain in \`.tool-versions\` and the \`+heroku goVersion\` line in \`go.mod\`
+            3. **dependency vuln:** bump the affected module with \`go get <module>@latest\`
+            4. Verify locally with \`govulncheck ./...\` before opening a PR
+
+            ### Failing run
+
+            ${runUrl}
+
+            ---
+            _Opened automatically by the Security workflow. Close with a comment if not exploitable in this context._`;
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `${title} (${date})`,
+              body,
+              labels: ['bug', 'triage'],
+            });
+
+  gosec:
+    # Skip on scheduled runs: gosec is static source analysis, so a daily
+    # cron produces the same findings as the last push. The schedule
+    # exists for govulncheck only (vuln.go.dev updates daily).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: ".tool-versions"
+          cache: true
+      - name: Install gosec
+        # Pinned to a release, because a new release can report findings
+        # in unchanged code. Dependabot does not update this pin.
+        run: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+      - name: Run gosec
+        run: gosec ./...
