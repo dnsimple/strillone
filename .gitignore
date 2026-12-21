@@ -1,6 +1,6 @@
-# Secrets
-/.env
-/.env.test
+# Local environment files
+/.env*
+!/.env*.example
 
 # Build
 /bin/strillone
