@@ -1,6 +1,6 @@
 # A copy of .github/workflows/fly-deploy.yml from the private
 # dnsimple/infra-flyio repository at
-# b9dbe4eef3f70c9c5925212e8dec3c7872ae7890, used by fly-deploy.yml.
+# 35e297d3cf3816b05a3d8a3990cb4e6d1390340b, used by fly-deploy.yml.
 # Strillone is public, and a public repository cannot call a private
 # repository's workflows. To update it, replace everything below this header
 # with that file at a newer commit, and change the commit above.
@@ -14,39 +14,62 @@ name: Fly Deploy
 # below in full.
 #
 # - Staging: every green CI run of a push to main deploys it, if that run is
-#   still the newest green CI run on main. A manual run deploys main's head, or
-#   any commit given.
-# - Production: deployed by hand. It deploys the commit staging runs, which
-#   must be on main and deployed to staging successfully. A commit given by
-#   hand is a rollback, and must have run in production before.
+#   still the newest green CI run on main. A manual run deploys the head of a
+#   branch (ref, main by default), or a commit given that is on the branch.
+# - Production: deployed by hand, from main only. A run without a commit
+#   promotes the commit staging runs, and a commit given is released the
+#   same way: it must be on main and deployed to staging successfully. A
+#   commit given with rollback must have run in production verified before,
+#   and rolls back to it.
 # - Neither environment moves backwards on its own: an automatic staging
-#   deploy or a production promotion older than what the app runs does
-#   nothing.
+#   deploy older than what the app runs does nothing, and a release to
+#   production older than what it runs is refused, with a commit or without,
+#   checked once the run has its turn to deploy. Only a rollback, asked for
+#   with rollback, goes back.
 # - An app with production only (production-only: true) has no staging: every
 #   green CI run of a push to main deploys production, under the same rules as
 #   staging above, and a manual run deploys main's head or any commit on main
 #   with a green CI run, which is also how it rolls back.
 # - The staging environment can go by another name (staging-environment), for
 #   an app whose pre-production environment is, say, its sandbox. The name is
-#   its GitHub environment, its fly/<name>.toml and its fly/<name> status.
+#   its GitHub environment, its fly/<staging-environment>.toml and its
+#   fly/<staging-environment> status.
+# - An app can also have a sandbox (sandbox-app), promoted from staging by
+#   hand under the production rules.
+# - A repository that deploys more than one app calls the workflow once for
+#   each, every one with a name. Each environment of a named app goes by
+#   <name>-<environment>: its GitHub environment, its
+#   fly/<name>-<environment>.toml, its fly/<name>-<environment> status, its
+#   concurrency group and its GitHub Deployments. The rules still go by the
+#   environment alone.
 #
-# Each app runs exactly one machine, and a deploy only ever updates it in place
-# (--update-only with the rolling strategy), so it never runs a second copy of
-# the app. If the machine's host cannot take the update, Fly replaces the
-# machine, destroying the old one before it launches the new one.
+# Each environment runs a fixed number of machines: one, or production-machines
+# for production. A deploy only ever updates them in place (--update-only with
+# the rolling strategy) and never adds one, so an app with one machine never
+# runs a second copy. If a machine's host cannot take the update, Fly replaces
+# the machine, destroying the old one before it launches the new one.
 #
-# Fly builds the image from the deployed commit and tags it `git-<sha>`. A
-# production rollback to a commit that ran there verified deploys the image Fly
-# last built for it instead, and builds the commit only if that fails before
-# reaching the machine, for example because Fly no longer keeps the image. A
-# deploy succeeds once the machine runs the commit's image, is started, passes
-# every health check its fly/<environment>.toml defines, and, if the caller
-# sets `boot-log-line`, has logged that line since it last started. The outcome
-# is a `fly/<environment>` commit status. The jobs use the caller's GitHub
-# environments only for their FLY_API_TOKEN (`deployment: false`), which the
-# caller must pass by name: a called workflow reads an environment secret its
-# caller didn't pass as empty. Each environment must accept runs from main
-# only, so a workflow edited on a branch cannot reach its token.
+# Fly builds the image from the deployed commit. It tags it
+# `<branch>-<short sha>` for people, and records the full commit in the
+# image's com.dnsimple.fly-deploy.commit label, which is how the workflow
+# tells which commit a machine runs (IMAGE_LABEL_JQ below). A deploy of
+# production or a sandbox to a commit that ran there verified before, a
+# rollback or a release again, deploys the image Fly last built for it
+# instead, if Fly's release history still names one and, for a
+# <branch>-<short sha> tag, the image's label records that commit (an older
+# git-<sha> tag names the whole commit). It builds the commit if there is
+# none, on any doubt, or if that deploy fails before reaching any machine,
+# for example because Fly no longer keeps the image. A deploy succeeds once
+# every machine runs the commit's image, is started, passes every health
+# check its fly/<environment>.toml defines, and, if the caller sets
+# `boot-log-line`, has logged that line since it last started. The outcome
+# is a `fly/<environment>` commit status (fly/<name>-<environment> for a
+# named app, as for its other names), and a deploy of the environment CI
+# deploys is also recorded as a GitHub Deployment. The jobs use the caller's
+# GitHub environments only for their FLY_API_TOKEN (`deployment: false`),
+# which the caller must pass by name: a called workflow reads an environment
+# secret its caller didn't pass as empty. Each environment must accept runs
+# from main only, so a workflow edited on a branch cannot reach its token.
 
 on:
   workflow_call:
@@ -62,21 +85,46 @@ on:
         type: boolean
         default: false
       staging-environment:
-        description: 'The name of the staging environment, if not staging: its GitHub environment, fly/<name>.toml and fly/<name> status. Not for production-only.'
+        description: 'The name of the staging environment, if not staging: its GitHub environment, fly/<staging-environment>.toml and fly/<staging-environment> status. Not for production-only.'
         required: false
         type: string
         default: 'staging'
+      sandbox-app:
+        description: 'The Fly app of a sandbox, promoted from staging by hand like production. Optional. Not for production-only, or with a staging-environment named sandbox.'
+        required: false
+        type: string
+        default: ''
+      name:
+        description: 'Only for a repository that deploys more than one app: a short name for this one, lowercase letters and digits, such as netlify. Each of its environments then goes by <name>-<environment>: its GitHub environment, fly/<name>-<environment>.toml, fly/<name>-<environment> status, concurrency group and GitHub Deployments.'
+        required: false
+        type: string
+        default: ''
       production-app:
         description: 'The Fly app of the production environment'
         required: true
         type: string
+      production-machines:
+        description: 'How many machines production runs. Every other environment runs one.'
+        required: false
+        type: number
+        default: 1
       environment:
-        description: 'The environment of a manual run: staging (or its staging-environment name) or production. Empty for a CI run.'
+        description: 'The environment of a manual run: staging (or its staging-environment name), sandbox if sandbox-app is set, or production. Empty for a CI run.'
         required: false
         type: string
         default: ''
       commit:
-        description: 'The commit of a manual run: full 40-character sha. Empty to deploy main (staging, or production without staging) or promote staging (production).'
+        description: 'The commit of a manual run: full 40-character sha. Staging: a commit on ref, empty for its head. Production or a sandbox: a commit on main that deployed to staging successfully, or with rollback one that ran there verified before; empty to promote the commit staging runs. Production without staging: a commit on main with a green CI run, empty for main.'
+        required: false
+        type: string
+        default: ''
+      ref:
+        description: 'The branch of a manual staging run, empty for main. Production and a sandbox take main only, and so does production without staging.'
+        required: false
+        type: string
+        default: ''
+      rollback:
+        description: 'true to roll production or a sandbox back to the commit given, which must have run there verified before, even to a commit older than it runs. A string, so a CI run can pass the empty input through: empty or false otherwise.'
         required: false
         type: string
         default: ''
@@ -97,6 +145,53 @@ on:
 
 permissions: {}
 
+# How an image names its commit, defined once. The deploy tags the image it
+# builds with label_for, for people, and records the full commit in its
+# commit_label image label. Every step that asks which commit a machine runs
+# reads that with machine_commit or runs_commit. They are jq definitions,
+# which a step puts in front of its own jq program; a workflow called from
+# another repository has no files of its own to share them through.
+env:
+  IMAGE_LABEL_JQ: |
+    # The tag of the image built from the commit $sha of the branch $ref:
+    # <branch>-<short sha>, like the images our other apps' release workflows
+    # build with docker/metadata-action. As there, any run of characters a
+    # Docker tag cannot hold becomes a dash, so feat/x is feat-x. The branch
+    # is cut so the tag stays within 128 characters. A branch starts with a
+    # letter, digit or underscore (the resolve job checks), so the tag does
+    # too, as it must.
+    def label_for($ref; $sha):
+      ($ref | gsub("[^A-Za-z0-9._-]+"; "-") | .[0:120]) + "-" + ($sha | .[0:7]);
+    # The image label that holds the full commit of an image this workflow
+    # built. A tag shows only 7 characters of it, and anyone can type one.
+    def commit_label: "com.dnsimple.fly-deploy.commit";
+    # The full commit an image's labels record in commit_label, or null.
+    # \A and \z anchor the whole text, here and below: jq's $ also matches
+    # before a final newline.
+    def labels_commit:
+      (if type == "object" then .[commit_label] else null end)
+      | if type == "string" and test("\\A[0-9a-f]{40}\\z") then . else null end;
+    # The commit a machine of the Machines API runs: the full sha in its
+    # image's commit_label, or in a git-<sha> tag, which images had before
+    # the label. null if neither names one, as for an image deployed by hand
+    # with flyctl's deployment-<id> tag.
+    def machine_commit:
+      (.image_ref.labels | labels_commit)
+      // ((.image_ref.tag // "") | if type == "string" and test("\\Agit-[0-9a-f]{40}\\z") then .[4:] else null end);
+    # Whether a machine runs the commit $sha, a full sha.
+    def runs_commit($sha): machine_commit == $sha;
+    # Whether an image tag may be of the commit $sha: its git-<sha> tag, or a
+    # <branch>-<short sha> one ending in its first 7 characters. Fly's release
+    # history names images by tag only, so this is how a deploy finds an
+    # image to reuse; the gate then reads a short tag's commit label.
+    def tag_of_commit($sha):
+      type == "string"
+      and (. == "git-" + $sha or (test("\\A.+-[0-9a-f]{7}\\z") and .[-7:] == ($sha | .[0:7])));
+    # The tag of an image reference such as registry.fly.io/app:<tag>, or
+    # null for a reference without one, or one by digest, which names no tag.
+    def ref_tag:
+      if type == "string" and test("\\A[^@]*:[^:/@]+\\z") then split(":") | last else null end;
+
 jobs:
   resolve:
     name: Choose what to deploy
@@ -112,12 +207,18 @@ jobs:
       contents: read
     outputs:
       environment: ${{ steps.resolve.outputs.environment }}
+      ci-environment: ${{ steps.resolve.outputs.ci-environment }}
+      prefix: ${{ steps.resolve.outputs.prefix }}
+      app: ${{ steps.resolve.outputs.app }}
+      machines: ${{ steps.resolve.outputs.machines }}
       sha: ${{ steps.resolve.outputs.sha }}
+      ref: ${{ steps.resolve.outputs.ref }}
       source: ${{ steps.resolve.outputs.source }}
     steps:
       # source says where the commit came from: ci (an automatic deploy),
-      # given (the commit input), main (a manual run of the environment CI
-      # deploys, without a commit) or staging (a production promotion, read by
+      # given (the commit input), rollback (the commit input, with rollback),
+      # head (a manual run of the environment CI deploys, without a commit:
+      # the head of ref) or staging (a promotion without a commit, read by
       # the staging-commit job).
       - name: Resolve the environment and commit
         id: resolve
@@ -126,16 +227,23 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ENVIRONMENT: ${{ inputs.environment }}
           INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_ROLLBACK: ${{ inputs.rollback }}
           # The caller's own workflow_dispatch inputs, which it must pass
           # through unchanged.
           DISPATCH_ENVIRONMENT: ${{ github.event.inputs.environment }}
           DISPATCH_COMMIT: ${{ github.event.inputs.commit }}
+          DISPATCH_REF: ${{ github.event.inputs.ref }}
+          DISPATCH_ROLLBACK: ${{ github.event.inputs.rollback }}
           RUN_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_PATH: ${{ github.event.workflow_run.path }}
           CI_WORKFLOW: ${{ inputs.ci-workflow }}
+          NAME: ${{ inputs.name }}
           STAGING_APP: ${{ inputs.staging-app }}
           STAGING_ENVIRONMENT: ${{ inputs.staging-environment }}
+          SANDBOX_APP: ${{ inputs.sandbox-app }}
           PRODUCTION_APP: ${{ inputs.production-app }}
+          PRODUCTION_MACHINES: ${{ inputs.production-machines }}
           PRODUCTION_ONLY: ${{ inputs.production-only }}
         run: |
           set -euo pipefail
@@ -145,7 +253,21 @@ jobs:
             exit 1
           }
 
+          # The apps go into job outputs and flyctl's arguments.
+          fly_app() {
+            [[ "$2" =~ ^[a-z0-9][a-z0-9-]*$ ]] || fail "$1 must be a Fly app name: lowercase letters, digits and dashes."
+          }
+
           [ -n "${PRODUCTION_APP}" ] || fail "production-app is required."
+          fly_app production-app "${PRODUCTION_APP}"
+          # A name goes before each environment's name, in a GitHub
+          # environment, a file, a status context and a concurrency group.
+          # Without dashes of its own, the first dash always ends it, so two
+          # named apps never share an environment.
+          if [ -n "${NAME}" ]; then
+            [[ "${NAME}" =~ ^[a-z][a-z0-9]{0,31}$ ]] || fail "name must be at most 32 lowercase letters and digits, starting with a letter."
+          fi
+          prefix="${NAME:+${NAME}-}"
           # The environment CI deploys: staging, or production for an app
           # with production only.
           if [ "${PRODUCTION_ONLY}" = "true" ]; then
@@ -156,27 +278,45 @@ jobs:
             if [ -z "${STAGING_APP}" ] || [ "${STAGING_APP}" = "${PRODUCTION_APP}" ]; then
               fail "staging-app must be a Fly app other than production-app. For an app without staging, set production-only instead."
             fi
+            fly_app staging-app "${STAGING_APP}"
             # It names a GitHub environment, a file and a status context.
             [[ "${STAGING_ENVIRONMENT}" =~ ^[a-z][a-z0-9-]{0,62}$ ]] || fail "staging-environment must be at most 63 lowercase letters, digits and dashes, starting with a letter."
             [ "${STAGING_ENVIRONMENT}" != "production" ] || fail "staging-environment cannot be production."
             ci_environment="${STAGING_ENVIRONMENT}"
           fi
+          if [ -n "${SANDBOX_APP}" ]; then
+            fly_app sandbox-app "${SANDBOX_APP}"
+            [ "${PRODUCTION_ONLY}" != "true" ] || fail "An app with production-only takes no sandbox-app."
+            [ "${STAGING_ENVIRONMENT}" != "sandbox" ] || fail "An app whose staging-environment is sandbox takes no sandbox-app."
+            if [ "${SANDBOX_APP}" = "${STAGING_APP}" ] || [ "${SANDBOX_APP}" = "${PRODUCTION_APP}" ]; then
+              fail "sandbox-app must be a Fly app other than staging-app and production-app."
+            fi
+          fi
+          [[ "${PRODUCTION_MACHINES}" =~ ^[1-9][0-9]?$ ]] || fail "production-machines must be a whole number from 1 to 99."
 
           environment="${INPUT_ENVIRONMENT:-${ci_environment}}"
-          if [ "${environment}" != "production" ] && [ "${environment}" != "${ci_environment}" ]; then
+          if [ "${environment}" != "production" ] && [ "${environment}" != "${ci_environment}" ] \
+            && { [ -z "${SANDBOX_APP}" ] || [ "${environment}" != "sandbox" ]; }; then
             if [ "${PRODUCTION_ONLY}" = "true" ]; then
               fail "This app has production only, so it cannot deploy '${environment}'."
             fi
-            fail "Unknown environment '${environment}'. This app deploys ${STAGING_ENVIRONMENT} and production."
+            fail "Unknown environment '${environment}'. This app deploys ${STAGING_ENVIRONMENT}${SANDBOX_APP:+, sandbox} and production."
           fi
           sha=""
+          ref="main"
+          branch_head=""
           source=""
+          case "${INPUT_ROLLBACK}" in
+            "" | false) rollback="false" ;;
+            true) rollback="true" ;;
+            *) fail "rollback must be true or false, not '${INPUT_ROLLBACK}'." ;;
+          esac
 
           if [ "${EVENT_NAME}" = "workflow_run" ]; then
             # A CI run only ever deploys the CI environment. The inputs belong
             # to manual runs, so a caller that sets them here is misconfigured.
-            if [ -n "${INPUT_ENVIRONMENT}" ] || [ -n "${INPUT_COMMIT}" ]; then
-              fail "A CI run takes no environment or commit. Pass the workflow_dispatch inputs through, as docs/fly-deploy.md in dnsimple/infra-flyio shows."
+            if [ -n "${INPUT_ENVIRONMENT}" ] || [ -n "${INPUT_COMMIT}" ] || [ -n "${INPUT_REF}" ] || [ "${rollback}" = "true" ]; then
+              fail "A CI run takes no environment, commit, ref or rollback. Pass the workflow_dispatch inputs through, as docs/fly-deploy.md in dnsimple/infra-flyio shows."
             fi
             # Only runs of ci-workflow can deploy. If the caller listens to
             # another workflow, every run would be skipped and stay green, so
@@ -189,33 +329,104 @@ jobs:
             source="ci"
           else
             # A caller that drops an input would turn a production deploy
-            # into a staging one, or a rollback into a promotion.
+            # into a staging one, a rollback into a promotion, or a branch
+            # into main. Its rollback input is a boolean, which GitHub shows
+            # as true or false.
             if { [ -n "${DISPATCH_ENVIRONMENT}" ] && [ "${DISPATCH_ENVIRONMENT}" != "${INPUT_ENVIRONMENT}" ]; } \
-              || { [ -n "${DISPATCH_COMMIT}" ] && [ "${DISPATCH_COMMIT}" != "${INPUT_COMMIT}" ]; }; then
-              fail "The caller does not pass its environment and commit inputs through. Pass them as docs/fly-deploy.md in dnsimple/infra-flyio shows."
+              || { [ -n "${DISPATCH_COMMIT}" ] && [ "${DISPATCH_COMMIT}" != "${INPUT_COMMIT}" ]; } \
+              || { [ -n "${DISPATCH_REF}" ] && [ "${DISPATCH_REF}" != "${INPUT_REF}" ]; } \
+              || { [ -n "${DISPATCH_ROLLBACK}" ] && [ "${DISPATCH_ROLLBACK}" != "${rollback}" ]; }; then
+              fail "The caller does not pass its environment, commit, ref and rollback inputs through. Pass them as docs/fly-deploy.md in dnsimple/infra-flyio shows."
             fi
             # The environments' branch policies protect the tokens; this
             # explains the failure when a run is started from a branch.
             if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
-              [ "${PRODUCTION_ONLY}" = "true" ] || fail "Start the workflow from main. To deploy a branch to ${STAGING_ENVIRONMENT}, pass its commit."
+              [ "${PRODUCTION_ONLY}" = "true" ] || fail "Start the workflow from main. To deploy a branch to ${STAGING_ENVIRONMENT}, pass it as ref."
               fail "Start the workflow from main."
+            fi
+            ref="${INPUT_REF:-main}"
+            if [ "${ref}" != "main" ]; then
+              # Only the environment CI deploys tries branches. Production
+              # and a sandbox release main, and so does production without
+              # staging.
+              if [ "${environment}" != "${ci_environment}" ] || [ "${PRODUCTION_ONLY}" = "true" ]; then
+                fail "Only main can be deployed to ${environment}."
+              fi
+              # The branch goes into API paths and the image label, which
+              # must start with a letter, digit or underscore. Within those
+              # characters, it must also be a name git allows (git
+              # check-ref-format): no part that starts with a dot or ends in
+              # .lock, no empty part, and no .. or trailing dot.
+              if ! [[ "${ref}" =~ ^[A-Za-z0-9_][A-Za-z0-9._/+-]*$ ]] \
+                || [[ "${ref}" == *..* || "${ref}" == *//* || "${ref}" == */.* || "${ref}" == */ || "${ref}" == *. ]] \
+                || [[ "${ref}" == *.lock || "${ref}" == *.lock/* ]]; then
+                fail "'${ref}' is not a branch this workflow deploys. A branch name here starts with a letter, digit or underscore, holds only those, dots, slashes, plus signs and dashes, and is a name git allows."
+              fi
+              # Looked up as a branch: a tag or a sha is refused, whether or
+              # not a commit is given, as the image tag names the branch.
+              # GitHub answers for a name it can tidy up, such as feat/./x,
+              # with the branch it tidies it to, so the name must come back
+              # as given.
+              found="$(gh api "repos/${GITHUB_REPOSITORY}/branches/${ref}" --jq '"\(.name) \(.commit.sha)"')" || fail "${ref} is not a branch of this repository."
+              branch_head="${found##* }"
+              [[ "${found}" = "${ref} ${branch_head}" && "${branch_head}" =~ ^[0-9a-f]{40}$ ]] || fail "${ref} is not a branch of this repository."
+            fi
+            # A rollback is a choice to go back, so it is asked for, never
+            # assumed: the environments promoted by hand take it, with the
+            # commit to go back to.
+            if [ "${rollback}" = "true" ]; then
+              [ "${PRODUCTION_ONLY}" != "true" ] || fail "An app with production only takes no rollback. Pass the commit to roll back to, any commit on main with a green CI run."
+              [ "${environment}" != "${ci_environment}" ] || fail "${environment} takes no rollback. It deploys any commit on the branch given as ref."
+              [ -n "${INPUT_COMMIT}" ] || fail "A rollback needs the commit to roll back to."
             fi
             if [ -n "${INPUT_COMMIT}" ]; then
               [[ "${INPUT_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || fail "The commit must be a full 40-character lowercase sha."
               gh api "repos/${GITHUB_REPOSITORY}/commits/${INPUT_COMMIT}" --jq .sha >/dev/null || fail "${INPUT_COMMIT} is not a commit in this repository."
               sha="${INPUT_COMMIT}"
-              source="given"
+              if [ "${rollback}" = "true" ]; then
+                source="rollback"
+              else
+                source="given"
+              fi
             elif [ "${environment}" = "${ci_environment}" ]; then
-              sha="${GITHUB_SHA}"
-              source="main"
+              # The head of ref: for main, as the run started, which is the
+              # commit it was started from.
+              if [ "${ref}" = "main" ]; then
+                sha="${GITHUB_SHA}"
+              else
+                sha="${branch_head}"
+              fi
+              source="head"
             else
               source="staging"
             fi
           fi
 
+          # The app and its machine count. For an app with production only,
+          # the CI environment is production.
+          case "${environment}" in
+            production)
+              app="${PRODUCTION_APP}"
+              machines="${PRODUCTION_MACHINES}"
+              ;;
+            "${ci_environment}")
+              app="${STAGING_APP}"
+              machines=1
+              ;;
+            *)
+              app="${SANDBOX_APP}"
+              machines=1
+              ;;
+          esac
+
           {
             echo "environment=${environment}"
+            echo "ci-environment=${ci_environment}"
+            echo "prefix=${prefix}"
+            echo "app=${app}"
+            echo "machines=${machines}"
             echo "sha=${sha}"
+            echo "ref=${ref}"
             echo "source=${source}"
           } >> "$GITHUB_OUTPUT"
 
@@ -227,11 +438,12 @@ jobs:
     timeout-minutes: 5
     # Only for the staging deploy token, which can read the staging app.
     environment:
-      name: ${{ inputs.staging-environment }}
+      name: ${{ needs.resolve.outputs.prefix }}${{ inputs.staging-environment }}
       deployment: false
     permissions: {}
     outputs:
       sha: ${{ steps.find.outputs.sha }}
+      label: ${{ steps.find.outputs.label }}
     env:
       FLY_APP: ${{ inputs.staging-app }}
       STAGING_ENVIRONMENT: ${{ inputs.staging-environment }}
@@ -261,11 +473,18 @@ jobs:
           [ "${count}" -eq 1 ] || fail "${STAGING_ENVIRONMENT} has ${count} machines, expected exactly one."
           state="$(jq -r '.[0].state' <<< "${machines}")"
           [ "${state}" = "started" ] || fail "The ${STAGING_ENVIRONMENT} machine is ${state}, not started."
-          tag="$(jq -r '.[0].image_ref.tag // ""' <<< "${machines}")"
-          [[ "${tag}" =~ ^git-[0-9a-f]{40}$ ]] || fail "The ${STAGING_ENVIRONMENT} machine runs image tag '${tag}', which this workflow did not build. Deploy ${STAGING_ENVIRONMENT} first."
+          # The commit comes from the image's commit label (or an old
+          # git-<sha> tag), the tag is shown for people. The deploy job checks
+          # the commit itself: on main, and deployed to staging successfully.
+          label="$(jq -r '.[0].image_ref.tag // ""' <<< "${machines}")"
+          sha="$(jq -r "${IMAGE_LABEL_JQ}"'.[0] | machine_commit // ""' <<< "${machines}")" || fail "Could not read which commit the ${STAGING_ENVIRONMENT} machine runs."
+          [ -n "${sha}" ] || fail "The ${STAGING_ENVIRONMENT} machine runs the image '${label}', which names no commit this workflow deployed. Deploy ${STAGING_ENVIRONMENT} first."
 
-          echo "Promoting ${tag#git-}, which ${STAGING_ENVIRONMENT} ran at $(date -u +%FT%TZ)." | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "sha=${tag#git-}" >> "$GITHUB_OUTPUT"
+          echo "Promoting ${sha} (image ${label}), which ${STAGING_ENVIRONMENT} ran at $(date -u +%FT%TZ)." | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "sha=${sha}"
+            echo "label=${label}"
+          } >> "$GITHUB_OUTPUT"
 
   deploy:
     name: Deploy
@@ -279,25 +498,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment:
-      name: ${{ needs.resolve.outputs.environment }}
+      name: ${{ needs.resolve.outputs.prefix }}${{ needs.resolve.outputs.environment }}
       deployment: false
     # On the job rather than the workflow, so runs that deploy nothing never
     # take a slot. Queue rather than cancel: a half-applied rollout is worse
     # than a slow one, and `queue: max` keeps every pending run instead of only
     # the newest. Concurrency groups belong to the calling repository.
     concurrency:
-      group: fly-deploy-${{ needs.resolve.outputs.environment }}
+      group: fly-deploy-${{ needs.resolve.outputs.prefix }}${{ needs.resolve.outputs.environment }}
       cancel-in-progress: false
       queue: max
     permissions:
       actions: read
       contents: read
+      deployments: write
       statuses: write
     env:
       ENVIRONMENT: ${{ needs.resolve.outputs.environment }}
+      # <name>- for a named app, empty otherwise: what goes before an
+      # environment's name in its status context, its fly/*.toml and its
+      # GitHub Deployments.
+      PREFIX: ${{ needs.resolve.outputs.prefix }}
       SHA: ${{ needs.resolve.outputs.sha || needs.staging-commit.outputs.sha }}
+      REF: ${{ needs.resolve.outputs.ref }}
       SOURCE: ${{ needs.resolve.outputs.source }}
-      FLY_APP: ${{ needs.resolve.outputs.environment == 'production' && inputs.production-app || inputs.staging-app }}
+      STAGING_LABEL: ${{ needs.staging-commit.outputs.label }}
+      FLY_APP: ${{ needs.resolve.outputs.app }}
+      MACHINE_COUNT: ${{ needs.resolve.outputs.machines }}
+      CI_ENVIRONMENT: ${{ needs.resolve.outputs.ci-environment }}
       STAGING_ENVIRONMENT: ${{ inputs.staging-environment }}
       PRODUCTION_ONLY: ${{ inputs.production-only }}
       CI_WORKFLOW: ${{ inputs.ci-workflow }}
@@ -332,62 +560,215 @@ jobs:
             exit 0
           }
 
-          # An API error aborts the run instead of reading as "no": each
-          # result is assigned before it is compared.
-          on_main() {
-            local status
-            status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main" --jq .status)" || fail "Could not compare ${SHA} with main."
-            [ "${status}" = "ahead" ] || [ "${status}" = "identical" ]
+          # Sets HEAD_SHA to the head of the branch $1. Branches are compared
+          # by their head's sha, never by name, as GitHub's compare also
+          # takes a tag or a sha by that name; and the lookup must answer for
+          # the name as given, not for one GitHub tidied it to. An API error
+          # aborts the run instead of reading as "no": each result is
+          # assigned before it is compared.
+          branch_head() {
+            local found
+            found="$(gh api "repos/${GITHUB_REPOSITORY}/branches/$1" --jq '"\(.name) \(.commit.sha)"')" || fail "Could not find the branch $1."
+            HEAD_SHA="${found##* }"
+            [[ "${found}" = "$1 ${HEAD_SHA}" && "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]] || fail "Could not find the branch $1."
           }
 
-          # Sets NEWER to the commit the app runs if it descends from SHA and
-          # is on main, and to nothing otherwise. A branch commit tried on
-          # staging is never newer, so the next green CI run replaces it.
-          read_newer() {
-            local machines tag current status
-            NEWER=""
-            machines="$(timeout 60 flyctl machines list --app "${FLY_APP}" --json)" || fail "Could not list the machines of ${FLY_APP}."
-            tag="$(jq -r '.[0].image_ref.tag // ""' <<< "${machines}")"
-            [[ "${tag}" =~ ^git-[0-9a-f]{40}$ ]] || return 0
-            current="${tag#git-}"
-            [ "${current}" != "${SHA}" ] || return 0
-            status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...${current}" --jq .status)" || fail "Could not compare ${SHA} with ${current}, which ${FLY_APP} runs."
-            [ "${status}" = "ahead" ] || return 0
-            status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${current}...main" --jq .status)" || fail "Could not compare ${current} with main."
-            if [ "${status}" = "ahead" ] || [ "${status}" = "identical" ]; then
-              NEWER="${current}"
+          # main's head, looked up once, by the first check that needs it, so
+          # every check of the run compares with the same main.
+          MAIN_HEAD=""
+          main_head() {
+            if [ -z "${MAIN_HEAD}" ]; then
+              branch_head main
+              MAIN_HEAD="${HEAD_SHA}"
             fi
           }
 
-          # The image a production rollback deploys, if any.
+          # Whether the commit $1 is on the branch whose head is $2: the head
+          # is $1 or descends from it.
+          reaches() {
+            local status
+            [ "$2" != "$1" ] || return 0
+            status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/$1...$2" --jq .status)" || fail "Could not compare $1 with $2."
+            [ "${status}" = "ahead" ] || [ "${status}" = "identical" ]
+          }
+
+          # Whether SHA is on the branch $1.
+          on_branch() {
+            if [ "$1" = "main" ]; then
+              main_head
+              reaches "${SHA}" "${MAIN_HEAD}"
+            else
+              branch_head "$1"
+              reaches "${SHA}" "${HEAD_SHA}"
+            fi
+          }
+
+          on_main() {
+            on_branch main
+          }
+
+          # Sets STAGING_STATE to the latest fly/<staging environment> status
+          # of SHA, or none. The combined status holds the latest status of
+          # each context, where a list of statuses could bury it under others.
+          # It comes in pages: gh reads them all, and the context appears in
+          # one of them. The context is safe in the jq program: the name and
+          # the staging environment's name are lowercase letters, digits and
+          # dashes.
+          staging_state() {
+            local states
+            states="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/status?per_page=100" \
+              --jq ".statuses[]? | select(.context == \"fly/${PREFIX}${STAGING_ENVIRONMENT}\") | .state")" \
+              || fail "Could not read the statuses of ${SHA}."
+            STAGING_STATE="${states%%$'\n'*}"
+            STAGING_STATE="${STAGING_STATE:-none}"
+          }
+
+          # Sets NEWER to a commit one of the app's machines runs if it
+          # descends from SHA and, unless $1 is `any`, is on main, and to
+          # nothing otherwise. For a CI deploy, a branch commit tried on
+          # staging is never newer, so the next green CI run replaces it. A
+          # promotion counts any descendant, so it never rolls back a commit
+          # that left main when main was rewritten. A machine on an image that
+          # names no commit, such as one deployed by hand, is neither older
+          # nor newer: it is noted and left out.
+          read_newer() {
+            local machines commits unknown current status
+            NEWER=""
+            machines="$(timeout 60 flyctl machines list --app "${FLY_APP}" --json)" || fail "Could not list the machines of ${FLY_APP}."
+            commits="$(jq -r "${IMAGE_LABEL_JQ}"'[.[] | machine_commit // empty] | unique | .[]' <<< "${machines}")" || fail "Could not read the machines of ${FLY_APP}."
+            unknown="$(jq -r "${IMAGE_LABEL_JQ}"'[.[] | select(machine_commit == null) | .image_ref.tag // "no image"] | unique | join(", ")' <<< "${machines}")" || fail "Could not read the machines of ${FLY_APP}."
+            [ -z "${unknown}" ] || echo "::notice title=Unknown image::${FLY_APP} runs images that name no commit (${unknown}), which count as neither older nor newer than ${SHA}."
+            for current in ${commits}; do
+              [ "${current}" != "${SHA}" ] || continue
+              status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...${current}" --jq .status)" || fail "Could not compare ${SHA} with ${current}, which ${FLY_APP} runs."
+              [ "${status}" = "ahead" ] || continue
+              if [ "${1:-}" = "any" ]; then
+                NEWER="${current}"
+                return 0
+              fi
+              main_head
+              if reaches "${current}" "${MAIN_HEAD}"; then
+                NEWER="${current}"
+                return 0
+              fi
+            done
+          }
+
+          # The image the deploy reuses, if any.
           image=""
 
-          # Sets image to the image of the newest complete release of SHA in
-          # the app's release history (its latest 25 releases, readable only
-          # with the production token), or to nothing. The release names the
-          # image by its git-<sha> tag only, so it is the image Fly last built
-          # for SHA.
+          # Sets RECORDED to the commit the image $1 in Fly's registry records
+          # in its commit label, or to nothing if it records none or can't be
+          # read. The registry takes the deploy token, without its FlyV1
+          # scheme, as the password of the user x, as flyctl logs Docker in.
+          # skopeo, which the runner image has, reads it from a file of the
+          # runner's own, removed straight after, so no other step or action
+          # can: the run stops if it can't be. Called in this shell, not in a
+          # command substitution, so that stop is the run's.
+          registry_commit() {
+            local auth inspected=""
+            RECORDED=""
+            auth="$(mktemp "${RUNNER_TEMP}/fly-registry-XXXXXX")" || return 0
+            if printf 'x:%s' "${FLY_API_TOKEN#FlyV1 }" | base64 -w0 | jq -R '{auths: {"registry.fly.io": {auth: .}}}' > "${auth}"; then
+              inspected="$(timeout 60 skopeo inspect --no-tags --authfile "${auth}" "docker://$1")" || inspected=""
+            fi
+            rm -f "${auth}" || fail "Could not remove ${auth}, which holds the deploy token."
+            [ -n "${inspected}" ] || return 0
+            RECORDED="$(jq -r "${IMAGE_LABEL_JQ}"'.Labels | labels_commit // ""' <<< "${inspected}")" || RECORDED=""
+          }
+
+          # Sets image to the image Fly last built for SHA, from the newest
+          # complete release of it in the app's release history (its latest
+          # 25 releases, readable only with the app's own token), if there is
+          # one and it is SHA's. Reuse saves a build and nothing more, so any
+          # doubt leaves image empty, and the commit is built from source. A
+          # release names its image by tag only. A git-<sha> tag holds the
+          # whole commit, but a <branch>-<short sha> one only 7 characters of
+          # it, which two commits can share: such an image must name SHA in
+          # its commit label too. A reference without a tag is not that image.
           release_image() {
-            local releases
-            releases="$(timeout 60 flyctl releases --app "${FLY_APP}" --json)" || fail "Could not read the release history of ${FLY_APP}."
-            image="$(jq -r --arg tag "git-${SHA}" \
-              '[.[] | select(.Status == "complete" and (.ImageRef // "" | endswith(":" + $tag))) | .ImageRef][0] // ""' <<< "${releases}")" \
-              || fail "Could not read the release history of ${FLY_APP}."
+            local releases candidate tag
+            if ! releases="$(timeout 60 flyctl releases --app "${FLY_APP}" --json)"; then
+              echo "::warning title=Building from source::Could not read the release history of ${FLY_APP}, so ${SHA} is built instead of reusing its image."
+              return 0
+            fi
+            if ! candidate="$(jq -r --arg sha "${SHA}" "${IMAGE_LABEL_JQ}"'
+              [.[] | select(.Status == "complete" and (.ImageRef | ref_tag | tag_of_commit($sha))) | .ImageRef][0] // ""' <<< "${releases}")"; then
+              echo "::warning title=Building from source::Could not read the release history of ${FLY_APP}, so ${SHA} is built instead of reusing its image."
+              return 0
+            fi
+            [ -n "${candidate}" ] || return 0
+            tag="${candidate##*:}"
+            if [ "${tag}" = "git-${SHA}" ]; then
+              image="${candidate}"
+              return 0
+            fi
+            registry_commit "${candidate}"
+            if [ "${RECORDED}" = "${SHA}" ]; then
+              image="${candidate}"
+            else
+              echo "::warning title=Building from source::The image ${candidate} records the commit ${RECORDED:-(none, or it could not be read)}, not ${SHA}, so ${SHA} is built instead."
+            fi
           }
 
-          # Whether SHA ever had a fly/production success. Any earlier
-          # success counts, not only the latest status: a failed attempt,
-          # such as a rollback that timed out, must not block the next one.
-          verified_in_production() {
+          # Sets VERIFIED to whether SHA ever had a fly/<environment>
+          # success, true or false, or to nothing if GitHub can't say. Any
+          # earlier success counts, not only the latest status: a failed
+          # attempt, such as a rollback that timed out, must not block the
+          # next one.
+          read_verified() {
             local found
+            VERIFIED=""
             found="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${SHA}/statuses?per_page=100" \
-              --jq '.[] | select(.context == "fly/production" and .state == "success") | .id')" \
-              || fail "Could not read the statuses of ${SHA}."
-            [ -n "${found}" ]
+              --jq ".[] | select(.context == \"fly/${PREFIX}${ENVIRONMENT}\" and .state == \"success\") | .id")" || return 0
+            if [ -n "${found}" ]; then VERIFIED=true; else VERIFIED=false; fi
           }
 
-          case "${SOURCE}" in
-            ci)
+          # Whether SHA ran here verified before, which a rollback needs: the
+          # run stops if GitHub can't say.
+          verified_here() {
+            read_verified
+            [ -n "${VERIFIED}" ] || fail "Could not read the statuses of ${SHA}."
+            [ "${VERIFIED}" = "true" ]
+          }
+
+          # A commit that ran here verified before needs no new build: reuses
+          # the image Fly last built for it. Only a saving, so if GitHub
+          # can't say, the commit is built.
+          reuse_if_verified() {
+            read_verified
+            case "${VERIFIED}" in
+              true) release_image ;;
+              false) ;;
+              *) echo "::warning title=Building from source::Could not read the statuses of ${SHA}, so it is built instead of reusing its image." ;;
+            esac
+          }
+
+          # Fails unless SHA is on main with a green CI run there, which is
+          # what production of an app without staging deploys.
+          on_main_with_green_ci() {
+            local green
+            on_main || fail "${SHA} is not on main."
+            green="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${CI_WORKFLOW}/runs?head_sha=${SHA}&branch=main&event=push&status=success&per_page=1" \
+              --jq '.total_count')" || fail "Could not look up the ${CI_WORKFLOW} runs of ${SHA}."
+            [ "${green}" -gt 0 ] || fail "${SHA} has no green ${CI_WORKFLOW} run on main."
+          }
+
+          # The rules depend on the kind of environment, then on where the
+          # commit came from (SOURCE). The kinds are staging, the environment
+          # CI deploys; production-only, production of an app without
+          # staging, which CI deploys instead; and promoted, production or a
+          # sandbox, promoted from staging by hand.
+          if [ "${PRODUCTION_ONLY}" = "true" ]; then
+            kind="production-only"
+          elif [ "${ENVIRONMENT}" = "${CI_ENVIRONMENT}" ]; then
+            kind="staging"
+          else
+            kind="promoted"
+          fi
+
+          case "${kind}/${SOURCE}" in
+            staging/ci | production-only/ci)
               # Runs are listed newest first by creation, and a re-run keeps
               # its creation time and id, so only the newest green run of the
               # CI workflow deploys.
@@ -403,54 +784,72 @@ jobs:
               read_newer
               [ -z "${NEWER}" ] || skip "${FLY_APP} runs ${NEWER}, which is newer than ${SHA}."
               ;;
-            staging)
-              on_main || fail "${STAGING_ENVIRONMENT} runs ${SHA}, which is not on main. Deploy main to ${STAGING_ENVIRONMENT} before promoting."
-              # Assigned before it is compared, like the results above.
-              statuses="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/statuses?per_page=100")" || fail "Could not read the statuses of ${SHA}."
-              state="$(jq -r --arg context "fly/${STAGING_ENVIRONMENT}" '[.[] | select(.context == $context)][0].state // "none"' <<< "${statuses}")"
-              [ "${state}" = "success" ] || fail "The last fly/${STAGING_ENVIRONMENT} status for ${SHA} is ${state}, not success. Deploy it to ${STAGING_ENVIRONMENT} again."
+            staging/head)
+              # Staging takes the head of any branch by hand: its head when
+              # the run started (the run's own commit for main, the head the
+              # resolve job read for another branch), even if the branch has
+              # moved on while the run waited. A commit pushed since is
+              # deployed by running again.
+              ;;
+            staging/given)
+              # The image label names the branch, so a commit given must be
+              # on it: a commit of another branch is given with that branch
+              # as ref.
+              on_branch "${REF}" || fail "${SHA} is not on ${REF}. Pass the branch it is on as ref."
+              ;;
+            production-only/head)
+              # A run without a commit must still find main there, so
+              # re-running an old one cannot roll production back.
+              main_head
+              [ "${MAIN_HEAD}" = "${SHA}" ] || fail "main has moved on from ${SHA}, which this run was started at. Start a new run, or pass the commit to roll back."
+              on_main_with_green_ci
+              ;;
+            production-only/given)
+              # Given by hand to roll back, any older commit on main, once CI
+              # passed on it. One that ran here verified before reuses its
+              # image, like a rollback of a promoted environment.
+              on_main_with_green_ci
+              reuse_if_verified
+              ;;
+            promoted/staging)
+              # A promotion without a commit: the one the staging machine
+              # runs, read by the staging-commit job when the run started.
+              on_main || fail "${STAGING_ENVIRONMENT} runs ${STAGING_LABEL} (${SHA}), which is not on main. Deploy main to ${STAGING_ENVIRONMENT} before promoting."
+              staging_state
+              [ "${STAGING_STATE}" = "success" ] || fail "The last fly/${PREFIX}${STAGING_ENVIRONMENT} status for ${SHA} is ${STAGING_STATE}, not success. Deploy it to ${STAGING_ENVIRONMENT} again."
               # A promotion chosen earlier, for example a failed one whose job
               # is re-run, must not replace a newer one that went out since.
-              read_newer
-              [ -z "${NEWER}" ] || fail "Production already runs ${NEWER}, which is newer than ${SHA}. To roll back, pass the commit."
+              read_newer any
+              [ -z "${NEWER}" ] || fail "${ENVIRONMENT} already runs ${NEWER}, which is newer than ${SHA}. To go back, pass a commit that ran in ${ENVIRONMENT} before, with rollback."
+              reuse_if_verified
               ;;
-            main | given)
-              if [ "${ENVIRONMENT}" != "production" ]; then
-                # Staging takes any commit by hand.
-                :
-              elif [ "${PRODUCTION_ONLY}" = "true" ]; then
-                # Without staging, production takes main's head or, given by
-                # hand to roll back, any older commit on main, once CI passed
-                # on it. A run without a commit must still find main there, so
-                # re-running an old one cannot roll production back.
-                if [ "${SOURCE}" = "main" ]; then
-                  status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main" --jq .status)" || fail "Could not compare ${SHA} with main."
-                  [ "${status}" = "identical" ] || fail "main has moved on from ${SHA}, which this run was started at. Start a new run, or pass the commit to roll back."
-                fi
-                on_main || fail "${SHA} is not on main."
-                green="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${CI_WORKFLOW}/runs?head_sha=${SHA}&branch=main&event=push&status=success&per_page=1" \
-                  --jq '.total_count')" || fail "Could not look up the ${CI_WORKFLOW} runs of ${SHA}."
-                [ "${green}" -gt 0 ] || fail "${SHA} has no green ${CI_WORKFLOW} run on main."
-                # A commit given by hand that ran here verified before is a
-                # rollback, and reuses its image like one below.
-                if [ "${SOURCE}" = "given" ] && verified_in_production; then
-                  release_image
-                fi
-              else
-                on_main || fail "${SHA} is not on main."
-                # A rollback target must have been released to production
-                # (Fly's release history) and verified there (a
-                # fly/production success). Fly records a release as complete
-                # before the app is verified, so the history alone is not
-                # enough.
-                release_image
-                if [ -z "${image}" ] || ! verified_in_production; then
-                  fail "${SHA} never ran in production with a verified deploy. A commit given for production is a rollback; to release a new commit, deploy it to ${STAGING_ENVIRONMENT} and promote ${STAGING_ENVIRONMENT}. To retry a failed promotion, re-run its failed job."
-                fi
-              fi
+            promoted/given)
+              # A commit named by hand, the way the bot promotes: a release,
+              # under the same rules as a promotion without a commit. Whether
+              # it ran here before does not make it a rollback, so neither a
+              # stale re-run nor a run that waited behind another deploy can
+              # move the environment back.
+              on_main || fail "${SHA} is not on main."
+              staging_state
+              [ "${STAGING_STATE}" = "success" ] || fail "The last fly/${PREFIX}${STAGING_ENVIRONMENT} status for ${SHA} is ${STAGING_STATE}, not success. Deploy it to ${STAGING_ENVIRONMENT} first, or, to go back to a commit that ran in ${ENVIRONMENT} before, pass rollback."
+              read_newer any
+              [ -z "${NEWER}" ] || fail "${ENVIRONMENT} already runs ${NEWER}, which is newer than ${SHA}. To go back to ${SHA}, pass rollback: it must have run in ${ENVIRONMENT} verified before."
+              reuse_if_verified
+              ;;
+            promoted/rollback)
+              # Asked for by name: the commit must have run here verified, and
+              # may be older than what runs. A fly/<environment> success is what
+              # shows it ran here: Fly records a release as complete before
+              # the app is verified. It reuses the image Fly last built for
+              # the commit, if its release history still has one.
+              on_main || fail "${SHA} is not on main."
+              verified_here || fail "${SHA} never ran verified in ${ENVIRONMENT}, so there is nothing to roll back to. To release it, deploy it to ${STAGING_ENVIRONMENT} and pass it without rollback."
+              release_image
               ;;
             *)
-              fail "Unknown source '${SOURCE}'."
+              # Every pair the resolve job produces has a rule above, so
+              # reaching this is a bug in this workflow.
+              fail "No deploy rule for ${kind} environments with source ${SOURCE}."
               ;;
           esac
           {
@@ -468,7 +867,7 @@ jobs:
 
       # Checked before the pending status, which a failure here would leave
       # replaced by a failure for a commit whose deploy never started.
-      - name: Check the app has exactly one machine
+      - name: Check the app's machines
         id: machine
         if: steps.gate.outputs.skip != 'true'
         env:
@@ -480,21 +879,26 @@ jobs:
             exit 1
           }
           count="$(jq 'length' <<< "${machines}")"
-          if [ "${count}" -ne 1 ]; then
-            echo "::error title=Not exactly one machine::${FLY_APP} has ${count} machines, and a deploy only updates exactly one. See \"If an app has no machine, or more than one\" in docs/fly-deploy.md of dnsimple/infra-flyio."
+          if [ "${count}" -ne "${MACHINE_COUNT}" ]; then
+            echo "::error title=Wrong number of machines::${FLY_APP} has ${count} machines, and a deploy only updates exactly ${MACHINE_COUNT}. See \"If an app has the wrong number of machines\" in docs/fly-deploy.md of dnsimple/infra-flyio."
             exit 1
           fi
           # Empty for a machine without a group, which flyctl puts in the
           # config's group.
-          echo "group=$(jq -r '.[0].config.metadata.fly_process_group // ""' <<< "${machines}")" >> "$GITHUB_OUTPUT"
+          groups="$(jq -c '[.[].config.metadata.fly_process_group // ""] | unique' <<< "${machines}")"
+          if [ "$(jq 'length' <<< "${groups}")" -ne 1 ]; then
+            echo "::error title=Not deployed::The machines of ${FLY_APP} are in different process groups, ${groups}, and a deploy only updates one group."
+            exit 1
+          fi
+          echo "group=$(jq -r '.[0]' <<< "${groups}")" >> "$GITHUB_OUTPUT"
 
-      # The config must deploy to that one machine and nothing else. flyctl
+      # The config must deploy to those machines and nothing else. flyctl
       # deploys to --app whatever the config says; it destroys machines whose
       # process group the config drops, and --update-only then creates none in
       # the new group; it strips checks meant for other groups; and machine
       # checks run the new image on an extra, temporary machine. A release
       # command would never run (--skip-release-command below), and auto-stop
-      # leaves the machine stopped, which the deploy neither starts nor can
+      # leaves a machine stopped, which the deploy neither starts nor can
       # verify, so both are refused. The config is
       # validated and read as flyctl itself parses it (`config validate`,
       # `config show --local`), not as TOML, so key case, repeated sections and
@@ -515,7 +919,7 @@ jobs:
 
           env, sha, app = os.environ["ENVIRONMENT"], os.environ["SHA"], os.environ["FLY_APP"]
           group = os.environ["MACHINE_GROUP"]
-          path = f"fly/{env}.toml"
+          path = f"fly/{os.environ['PREFIX']}{env}.toml"
           if not os.path.isfile(path):
               fail(f"{sha} has no {path}, so it cannot be deployed to Fly.")
           def flyctl(*args):
@@ -536,7 +940,7 @@ jobs:
           http_service = config.get("http_service") or {}
           services = config.get("services") or []
           if any(section.get("machine_checks") for section in [config, http_service, *services]):
-              fail(f"{path} defines machine_checks, which run the new image on a second machine.")
+              fail(f"{path} defines machine_checks, which run the new image on an extra machine.")
           if (config.get("deploy") or {}).get("release_command"):
               fail(f"{path} sets a release_command, which this workflow never runs. Run it when the app boots instead.")
           # flyctl shows 'off' as false, and leaves it out when unset.
@@ -545,7 +949,7 @@ jobs:
 
           groups = sorted((config.get("processes") or {"app": None}).keys())
           if len(groups) != 1 or (group and groups != [group]):
-              fail(f"{path} defines the process groups {groups}, but the app's one machine is in '{group or 'no group'}'. A deploy would leave it without a machine.")
+              fail(f"{path} defines the process groups {groups}, but the app's machines are in '{group or 'no group'}'. A deploy would leave it without a machine.")
           group = groups[0]
 
           # flyctl's selector: no processes, the group itself, or "" for the
@@ -561,40 +965,87 @@ jobs:
           if checks == 0 and not os.environ.get("BOOT_LOG_LINE"):
               fail(f"{path} has no health check for the '{group}' machine and the caller sets no boot-log-line, so nothing would show the app is ready.")
 
+      # A deploy of the environment CI deploys is also recorded as a GitHub
+      # Deployment, because it goes out without anyone asking for it. Other
+      # environments are deployed by hand, and their fly/<environment> status
+      # is their record. The Deployment names the sha rather than the branch,
+      # so it stays right once the branch moves on. It is a record, not a
+      # gate: if GitHub refuses it, the run warns and deploys all the same.
       - name: Mark the deployment as pending
         id: pending
         if: steps.gate.outputs.skip != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
+            const { owner, repo } = context.repo;
+            const sha = process.env.SHA;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             await github.rest.repos.createCommitStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: process.env.SHA,
+              owner,
+              repo,
+              sha,
               state: 'pending',
-              description: process.env.SHA.substring(0, 7),
-              context: `fly/${process.env.ENVIRONMENT}`,
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              description: sha.substring(0, 7),
+              context: `fly/${process.env.PREFIX}${process.env.ENVIRONMENT}`,
+              target_url: runUrl,
             });
+            if (process.env.ENVIRONMENT !== process.env.CI_ENVIRONMENT) return;
+            try {
+              const { data: deployment } = await github.rest.repos.createDeployment({
+                owner,
+                repo,
+                ref: sha,
+                environment: `${process.env.PREFIX}${process.env.ENVIRONMENT}`,
+                task: 'deploy',
+                auto_merge: false,
+                required_contexts: [],
+                // A description holds 140 characters; the end, with the
+                // sha, is what counts.
+                description: `${process.env.REF} ${sha.substring(0, 7)}`.slice(-140),
+                transient_environment: false,
+                production_environment: process.env.ENVIRONMENT === 'production',
+              });
+              if (!deployment.id) throw new Error(deployment.message ?? 'GitHub returned no deployment');
+              // Set before the status, so the outcome step finishes a
+              // Deployment that was created whatever happens next.
+              core.setOutput('deployment-id', String(deployment.id));
+              await github.rest.repos.createDeploymentStatus({
+                owner,
+                repo,
+                deployment_id: deployment.id,
+                state: 'in_progress',
+                log_url: runUrl,
+              });
+            } catch (error) {
+              core.warning(`Could not record the deploy of ${sha} as a GitHub Deployment: ${error.message}`);
+            }
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # The flags keep a deployed commit from starting a second copy, whatever
-      # its fly/<env>.toml says:
-      # - --update-only: Fly updates the machine it finds and never adds one,
+      # The flags keep a deployed commit from adding a machine, whatever its
+      # fly/<env>.toml says:
+      # - --update-only: Fly updates the machines it finds and never adds one,
       #   not even for a new process group, so a machine destroyed after the
       #   check above is not recreated; the deploy fails instead.
-      # - --strategy rolling: updates that machine in place. bluegreen and
-      #   canary start a new machine next to the old one.
+      # - --strategy rolling: updates each machine in place, one after
+      #   another. bluegreen and canary start new machines next to the old
+      #   ones.
       # - --skip-release-command: a release command runs on a temporary
       #   machine with the app's secrets. The check above refuses a config
       #   that sets one, so none is dropped without notice.
+      # The image is tagged <branch>-<short sha> for people, and carries the
+      # full commit in its commit_label image label, which is what later runs
+      # read to tell which commit a machine runs.
       # PACKAGER_VERSION is the build argument the apps' Dockerfiles read the
-      # version from; an app that does not declare it ignores it.
+      # version from; an app that does not declare it ignores it. GO_VERSION is
+      # the golang version in the commit's .tool-versions, which the Go apps'
+      # Dockerfiles build with, as their Makefiles and release workflows pass
+      # it. It is passed only if .tool-versions names one.
       #
-      # A production rollback deploys the image Fly last built for the commit
+      # A deploy of a commit that ran in the environment before, such as a
+      # rollback, deploys the image the gate found Fly last built for it
       # rather than a fresh build. Fly only promises to keep an image while a
       # machine uses it, so the image may be gone: a deploy that fails without
-      # reaching the machine, for that or any other reason, builds the commit
+      # reaching any machine, for that or any other reason, builds the commit
       # from source instead. The new deploy is verified like any other.
       - name: Deploy
         id: deploy
@@ -608,7 +1059,7 @@ jobs:
 
           deploy() {
             flyctl deploy . \
-              --config "fly/${ENVIRONMENT}.toml" \
+              --config "fly/${PREFIX}${ENVIRONMENT}.toml" \
               --app "${FLY_APP}" \
               "$@" \
               --strategy rolling \
@@ -622,30 +1073,59 @@ jobs:
             if deploy --image "${IMAGE}"; then
               exit 0
             fi
-            # Built again only if the machine never got the image: a deploy
-            # that updated it and then failed is not retried.
-            # Any error reading the machine fails the step instead.
-            machines="$(timeout 60 flyctl machines list --app "${FLY_APP}" --json)"
-            tag="$(jq -er 'if length == 1 then .[0].image_ref.tag // "" else error("expected one machine") end' <<< "${machines}")"
-            [ "${tag}" != "git-${SHA}" ] || exit 1
+            # Built again only if no machine runs the commit yet: a deploy
+            # that updated one and then failed is not retried. Any error
+            # reading the machines fails the step instead. jq -e exits 1 for
+            # false, and with another status if it could not run its program.
+            machines="$(timeout 60 flyctl machines list --app "${FLY_APP}" --json)" || {
+              echo "::error title=Not deployed::Could not deploy ${IMAGE}, nor list the machines of ${FLY_APP} to tell whether to build ${SHA} instead."
+              exit 1
+            }
+            untouched=0
+            jq -e --arg sha "${SHA}" --argjson count "${MACHINE_COUNT}" "${IMAGE_LABEL_JQ}"'
+              length == $count and all(.[]; runs_commit($sha) | not)' <<< "${machines}" >/dev/null || untouched=$?
+            if [ "${untouched}" -eq 1 ]; then
+              echo "::error title=Not deployed::Could not deploy ${IMAGE}, and it is built again only while ${FLY_APP} still has its ${MACHINE_COUNT} machines and none of them runs ${SHA}, which is no longer so."
+              exit 1
+            elif [ "${untouched}" -ne 0 ]; then
+              echo "::error title=Not deployed::Could not deploy ${IMAGE}, nor read the machines of ${FLY_APP} to tell whether to build ${SHA} instead."
+              exit 1
+            fi
             echo "::warning title=Rebuilding::Could not deploy ${IMAGE}, which Fly may no longer keep. Building ${SHA} from source instead."
           fi
+          build_args=(--build-arg "PACKAGER_VERSION=${SHA}")
+          if [ -f .tool-versions ]; then
+            go_version="$(awk '$1 == "golang" { print $2 }' .tool-versions)"
+            if [ -n "${go_version}" ]; then
+              build_args+=(--build-arg "GO_VERSION=${go_version}")
+            fi
+          fi
+          label="$(jq -nr --arg ref "${REF}" --arg sha "${SHA}" "${IMAGE_LABEL_JQ}"'label_for($ref; $sha)')" || {
+            echo "::error title=Not deployed::Could not work out the image tag for ${SHA}."
+            exit 1
+          }
+          commit_label="$(jq -nr "${IMAGE_LABEL_JQ}"'commit_label')" || {
+            echo "::error title=Not deployed::Could not work out the image label for ${SHA}."
+            exit 1
+          }
           deploy \
             --remote-only \
-            --image-label "git-${SHA}" \
-            --build-arg "PACKAGER_VERSION=${SHA}"
+            --image-label "${label}" \
+            --label "${commit_label}=${SHA}" \
+            "${build_args[@]}"
 
       # flyctl can report success without the app being ready: it updates a
       # stopped machine without starting it, and a machine without health
-      # checks can start and then crash. So require the app's one machine, on
-      # this image, to be started, to report every health check its config
-      # defines as passing, and to have logged BOOT_LOG_LINE after its latest
-      # start. Fly updates the machine in place, so the buffered logs still
-      # hold the previous boot's line: times are compared in milliseconds, and
-      # the boot must still be the current one afterwards. A line logged as the
-      # process starts can be stamped a few milliseconds before the start event,
-      # so up to a second before it counts; the previous boot ended well before
-      # that, when the update stopped it.
+      # checks can start and then crash. So require each of the app's
+      # machines, on this image, to be started, to report every health check
+      # its config defines as passing, and to have logged BOOT_LOG_LINE after
+      # its latest start. Fly updates each machine in place, so the buffered
+      # logs still hold the previous boot's line: times are compared in
+      # milliseconds, and the boots must still be the current ones afterwards.
+      # A line logged as the process starts can be stamped a few milliseconds
+      # before the start event, so up to a second before it counts, but never
+      # one from before the machine's last exit or stop, which ended the
+      # previous boot.
       - name: Wait for the app to be ready
         id: verify
         if: steps.gate.outputs.skip != 'true'
@@ -656,52 +1136,84 @@ jobs:
           set +e
           set -uo pipefail
 
-          # The id and latest start, in milliseconds, of the app's only machine
-          # while it runs this image, is started, and reports as many passing
-          # checks as its config defines, at least one unless a boot log line
-          # shows readiness. Empty otherwise.
+          # Without a boot log line, a machine needs a health check to show
+          # it is ready.
+          need_check="$([ -n "${BOOT_LOG_LINE}" ] && echo false || echo true)"
+
+          # One line per machine, its id, its latest start and the last exit
+          # or stop before that start (0 if none), in milliseconds, once the
+          # app has exactly MACHINE_COUNT machines and each runs this
+          # image, is started, and reports as many passing checks as its
+          # config defines, at least one unless a boot log line shows
+          # readiness. Empty otherwise. The $ names are jq's own variables.
+          # shellcheck disable=SC2016
+          ready_filter="${IMAGE_LABEL_JQ}"'
+                  select(length == $count)
+                  | map(select(runs_commit($sha) and .state == "started")
+                      | (([.config.services[]?.checks[]?] | length) + (.config.checks // {} | length)) as $expected
+                      | select($expected > 0 or ($need_check | not))
+                      | select((.checks // []) | length == $expected and all(.[]; .status == "passing"))
+                      | ([.events[]? | select(.type == "start") | .timestamp] | max // "") as $start
+                      | ([.events[]? | select((.type == "exit" or .type == "stop") and $start != "" and .timestamp <= $start) | .timestamp] | max // 0) as $ended
+                      | "\(.id) \($start) \($ended)")
+                  | select(length == $count)
+                  | sort | .[]'
           ready_since() {
             timeout 30 flyctl machines list --app "${FLY_APP}" --json 2>/dev/null \
-              | jq -r --arg tag "git-${SHA}" --argjson need_check "$([ -n "${BOOT_LOG_LINE}" ] && echo false || echo true)" '
-                  select(length == 1) | .[0]
-                  | select(.image_ref.tag == $tag and .state == "started")
-                  | (([.config.services[]?.checks[]?] | length) + (.config.checks // {} | length)) as $expected
-                  | select($expected > 0 or ($need_check | not))
-                  | select((.checks // []) | length == $expected and all(.[]; .status == "passing"))
-                  | "\(.id) \([.events[]? | select(.type == "start") | .timestamp] | max // "")"' 2>/dev/null
+              | jq -r --arg sha "${SHA}" --argjson count "${MACHINE_COUNT}" --argjson need_check "${need_check}" "${ready_filter}" 2>/dev/null
           }
 
           # Whether machine $1 logged BOOT_LOG_LINE at most a second before $2,
-          # a time in milliseconds, or later. Always true without a
-          # BOOT_LOG_LINE.
+          # a time in milliseconds, or later, and after $3, the end of its
+          # previous boot. Always true without a BOOT_LOG_LINE.
           logged_since() {
             [ -n "${BOOT_LOG_LINE}" ] || return 0
             timeout 20 flyctl logs --app "${FLY_APP}" --no-tail --json 2>/dev/null \
-              | jq -e -s --arg id "$1" --argjson since "$2" --arg line "${BOOT_LOG_LINE}" '
+              | jq -e -s --arg id "$1" --argjson since "$2" --argjson ended "$3" --arg line "${BOOT_LOG_LINE}" '
                   def epoch_ms:
                     ((sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) * 1000)
                     + (([capture("\\.(?<f>[0-9]+)Z$").f] | first // "0") + "000" | .[0:3] | tonumber);
-                  map(select(.instance == $id and .message == $line and (.timestamp | epoch_ms) >= $since - 1000))
+                  map(select(.instance == $id and .message == $line
+                    and (.timestamp | epoch_ms) >= $since - 1000 and (.timestamp | epoch_ms) > $ended))
                   | length > 0' >/dev/null 2>&1
           }
+
+          # Whether every line of $1, as ready_since prints them, names a
+          # machine that logged BOOT_LOG_LINE since its latest start.
+          all_logged() {
+            local id since ended
+            [ -n "$1" ] || return 1
+            while read -r id since ended; do
+              [[ "${id}" =~ ^[0-9a-z]+$ && "${since}" =~ ^[0-9]+$ && "${ended}" =~ ^[0-9]+$ ]] || return 1
+              logged_since "${id}" "${since}" "${ended}" || return 1
+            done <<< "$1"
+          }
+
+          # ready_since hides jq's errors, as a poll may read a failed
+          # request, so a filter that does not compile, for example after a
+          # definition it calls was renamed, would only show as a timeout.
+          # Run it once on no machines, with its errors shown.
+          if ! jq -r --arg sha "${SHA}" --argjson count "${MACHINE_COUNT}" --argjson need_check "${need_check}" "${ready_filter}" <<< '[]' >/dev/null; then
+            echo "::error title=Not verified::The filter that checks the machines does not compile, so the deploy cannot be verified."
+            exit 1
+          fi
 
           deadline=$((SECONDS + 180))
           while [ "${SECONDS}" -lt "${deadline}" ]; do
             ready="$(ready_since)"
-            if [[ "${ready}" =~ ^[0-9a-z]+\ [0-9]+$ ]] \
-              && logged_since "${ready% *}" "${ready#* }" && [ "$(ready_since)" = "${ready}" ]; then
-              echo "${FLY_APP} runs git-${SHA} on one ready machine."
+            if all_logged "${ready}" && [ "$(ready_since)" = "${ready}" ]; then
+              echo "${FLY_APP} runs ${SHA} on ${MACHINE_COUNT} ready machine(s)."
               exit 0
             fi
             sleep 5
           done
-          wanted="exactly one started machine on git-${SHA} with every health check passing"
+          wanted="exactly ${MACHINE_COUNT} started machine(s), all on an image of ${SHA} with every health check passing"
           if [ -n "${BOOT_LOG_LINE}" ]; then
-            wanted="${wanted}, which logged \"${BOOT_LOG_LINE}\" since its latest start"
+            wanted="${wanted}, each of which logged \"${BOOT_LOG_LINE}\" since its latest start"
           fi
           echo "::error title=Not verified::${FLY_APP} did not run ${wanted} within ${SECONDS}s. Check the logs with: fly logs -a ${FLY_APP}"
           timeout 30 flyctl machines list --app "${FLY_APP}" --json 2>/dev/null \
-            | jq -r '.[] | "\(.id) \(.state) \(.image_ref.tag // "-") checks: \([.checks[]? | .status] | join(",") | if . == "" then "none" else . end)"'
+            | jq -r "${IMAGE_LABEL_JQ}"'.[] | "\(.id) \(.state) \(.image_ref.tag // "-") commit: \(machine_commit // "unknown") checks: \([.checks[]? | .status] | join(",") | if . == "" then "none" else . end)"'
           exit 1
 
       - name: Publish the deployment outcome
@@ -712,16 +1224,91 @@ jobs:
         env:
           DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          DEPLOYMENT_ID: ${{ steps.pending.outputs.deployment-id }}
         with:
           script: |
+            const { owner, repo } = context.repo;
+            const sha = process.env.SHA;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             const ok = process.env.DEPLOY_OUTCOME === 'success' && process.env.VERIFY_OUTCOME === 'success';
-            await github.rest.repos.createCommitStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              sha: process.env.SHA,
-              state: ok ? 'success' : 'failure',
-              description: process.env.SHA.substring(0, 7),
-              context: `fly/${process.env.ENVIRONMENT}`,
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            });
+            // The commit status first: it is what a promotion checks, so
+            // nothing else this step does may hold it up. Each write is tried
+            // on its own, so one GitHub refuses still leaves the other done.
+            let statusError;
+            try {
+              await github.rest.repos.createCommitStatus({
+                owner,
+                repo,
+                sha,
+                state: ok ? 'success' : 'failure',
+                description: sha.substring(0, 7),
+                context: `fly/${process.env.PREFIX}${process.env.ENVIRONMENT}`,
+                target_url: runUrl,
+              });
+            } catch (error) {
+              statusError = error;
+            }
+            if (process.env.DEPLOYMENT_ID) {
+              const current = Number(process.env.DEPLOYMENT_ID);
+              let recorded = false;
+              try {
+                await github.rest.repos.createDeploymentStatus({
+                  owner,
+                  repo,
+                  deployment_id: current,
+                  state: ok ? 'success' : 'failure',
+                  log_url: runUrl,
+                  environment_url: `https://fly.io/apps/${process.env.FLY_APP}/monitoring`,
+                });
+                recorded = true;
+              } catch (error) {
+                core.warning(`Could not record the outcome of the GitHub Deployment of ${sha}: ${error.message}`);
+              }
+              // GitHub never retires an older production Deployment on its
+              // own, and did not retire staging ones either when tried, so
+              // once this one is recorded as a success, the run retires the
+              // ones before it: those that succeeded, and those a run that
+              // died left in progress. Deploys of an environment run one at a
+              // time, so an older Deployment still in progress is stale.
+              // Deployments are listed newest first, and each successful run
+              // retires the ones before it, so the walk stops at the first one
+              // already inactive instead of reading every status ever written.
+              if (ok && recorded) {
+                try {
+                  const { data: deployments } = await github.rest.repos.listDeployments({
+                    owner,
+                    repo,
+                    environment: `${process.env.PREFIX}${process.env.ENVIRONMENT}`,
+                    per_page: 100,
+                  });
+                  for (const deployment of deployments) {
+                    if (deployment.id >= current) continue;
+                    const { data: statuses } = await github.rest.repos.listDeploymentStatuses({
+                      owner,
+                      repo,
+                      deployment_id: deployment.id,
+                      per_page: 1,
+                    });
+                    // One without a status is one whose run died before it
+                    // set the first: as stale as one left in progress.
+                    const state = statuses[0]?.state ?? 'pending';
+                    if (state === 'inactive') break;
+                    if (!['success', 'in_progress', 'queued', 'pending'].includes(state)) continue;
+                    await github.rest.repos.createDeploymentStatus({
+                      owner,
+                      repo,
+                      deployment_id: deployment.id,
+                      state: 'inactive',
+                    });
+                  }
+                } catch (error) {
+                  core.warning(`Could not mark the GitHub Deployments before ${sha} inactive: ${error.message}`);
+                }
+              }
+            }
+            // Without its commit status, the deploy is not recorded, which
+            // a promotion would read as not deployed: the step fails.
+            if (statusError) {
+              core.setFailed(`Could not set the fly/${process.env.PREFIX}${process.env.ENVIRONMENT} status of ${sha}: ${statusError.message}`);
+            }
           github-token: ${{ secrets.GITHUB_TOKEN }}

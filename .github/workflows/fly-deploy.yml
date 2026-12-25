@@ -23,9 +23,19 @@ on:
           - staging
           - production
       commit:
-        description: 'Full 40-character sha. Staging: any commit, defaults to main. Production: a rollback to a commit that ran in production before; leave empty to promote staging.'
+        description: 'Full 40-character sha. Staging: a commit on the branch, defaults to its head. Production: a commit on main that deployed to staging, or with rollback one that ran in production before; leave empty to promote staging.'
         required: false
         type: string
+      ref:
+        description: 'Staging only: the branch to deploy.'
+        required: false
+        type: string
+        default: main
+      rollback:
+        description: 'Production only: roll back to the commit given, which ran in production before.'
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -35,11 +45,14 @@ jobs:
     permissions:
       actions: read
       contents: read
+      deployments: write
       statuses: write
     with:
       staging-app: dnsimple-strillone-staging
       production-app: dnsimple-strillone
       environment: ${{ inputs.environment }}
       commit: ${{ inputs.commit }}
+      ref: ${{ inputs.ref }}
+      rollback: ${{ format('{0}', inputs.rollback) }}
     secrets:
       FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
