@@ -189,6 +189,34 @@ func Test_Message_DNSSECEventData(t *testing.T) {
 	})
 }
 
+func Test_Message_WebhookEventData(t *testing.T) {
+	tests := []struct {
+		name    string
+		event   string
+		url     string
+		action  string
+		display string
+	}{
+		{"create", "webhook.create", "https://strillone.example.com/slack/alpha/beta/gamma", "created", "strillone.example.com"},
+		{"delete", "webhook.delete", "https://strillone.example.com/slack/alpha/beta/gamma", "deleted", "strillone.example.com"},
+		{"credentials and query", "webhook.create", "https://user:password@example.com/?token=secret", "created", "example.com"},
+		{"no host", "webhook.create", "/slack/alpha/beta/gamma", "created", "42"},
+		{"malformed URL", "webhook.create", "https://example.com:port/slack/alpha/beta/gamma", "created", "42"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service := NewTestMessagingService("dummyMessagingService")
+			payload := fmt.Sprintf(`{"data": {"webhook": {"id": 42, "url": %q}}, "name": %q, "actor": {"pretty": "john.doe@email.com"}, "account": {"id": 123, "display": "Personal"}}`, tt.url, tt.event)
+			event, err := webhook.ParseEvent([]byte(payload))
+			assert.NoError(t, err)
+
+			result := xservice.Message(service, event, dnsimpleURL)
+			assert.Equal(t, fmt.Sprintf("[<Personal|https://app.dnsimple.com/a/123/account>] john.doe@email.com %s the webhook <%s|https://app.dnsimple.com/a/123/webhooks/42>", tt.action, tt.display), result)
+		})
+	}
+}
+
 func Test_Message_ZoneEventData(t *testing.T) {
 	t.Run("zone.create", func(t *testing.T) {
 		service := NewTestMessagingService("dummyMessagingService")

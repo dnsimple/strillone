@@ -39,7 +39,8 @@ func NewServer(dnsimpleURL, slackURL string) *Server {
 		slackURL:     slackURL,
 	}
 
-	mux.Handle("GET /", http.HandlerFunc(server.Root))
+	// Match only the root path, because the path of a webhook URL contains the Slack token.
+	mux.Handle("GET /{$}", http.HandlerFunc(server.Root))
 	mux.Handle("POST /slack/{slackAlpha}/{slackBeta}/{slackGamma}", http.HandlerFunc(server.Slack))
 	return server
 }
