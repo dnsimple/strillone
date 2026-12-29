@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/dnsimple/dnsimple-go/v9/dnsimple/webhook"
 	"github.com/slack-go/slack"
 )
+
+// slackClient has a timeout below the WriteTimeout of the server, so that the
+// handler can always answer.
+var slackClient = &http.Client{Timeout: 10 * time.Second}
 
 // MessagingService represents a service where the event is published.
 // Some examples are Slack, HipChat, and Campfire.
@@ -82,7 +87,7 @@ func (s *SlackService) PostEvent(event *webhook.Event) (string, error) {
 		Attachments: []slack.Attachment{attachment},
 	}
 
-	err := slack.PostWebhook(slackWebhookURL, &msg)
+	err := slack.PostWebhookCustomHTTP(slackWebhookURL, slackClient, &msg)
 	if err != nil {
 		return "", err
 	}
