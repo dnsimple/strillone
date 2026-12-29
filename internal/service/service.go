@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -89,8 +90,17 @@ func (s *SlackService) PostEvent(event *webhook.Event) (string, error) {
 
 	err := slack.PostWebhookCustomHTTP(slackWebhookURL, slackClient, &msg)
 	if err != nil {
-		return "", err
+		return "", redactURL(err)
 	}
 
 	return text, nil
+}
+
+// redactURL removes the request URL from err, because the URL contains the Slack token.
+func redactURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("failed to post webhook: %w", urlErr.Err)
+	}
+	return err
 }

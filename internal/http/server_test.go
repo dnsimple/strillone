@@ -1,6 +1,8 @@
 package http_test
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,4 +79,29 @@ func TestSlackTwice(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, responseDuplicate.Code)
 	assert.Equal(t, "skipped;already-processed", responseDuplicate.Header().Get(appServer.HeaderProcessingStatus))
+}
+
+func TestSlackConnectionErrorDoesNotExposeToken(t *testing.T) {
+	slack := httptest.NewServer(http.NotFoundHandler())
+	slackURL := slack.URL
+	slack.Close()
+
+	var logs bytes.Buffer
+	defaultLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(defaultLogger) })
+
+	payload := `{"data": {"domain": {"id": 1, "name": "example.com"}}, "actor": {"id": "1", "entity": "user", "pretty": "example@example.com"}, "account": {"id": 1010, "display": "User", "identifier": "user"}, "name": "domain.create", "api_version": "v2", "request_identifier": "096bfc29-2bf0-40c6-1111-f03b1f8521f1"}`
+	request := httptest.NewRequest("POST", "/slack/alpha-token/beta-token/gamma-token", strings.NewReader(payload))
+	response := httptest.NewRecorder()
+
+	appServer.NewServer("https://app.dnsimple.com", slackURL).ServeHTTP(response, request)
+
+	assert.Equal(t, http.StatusInternalServerError, response.Code)
+	assert.Contains(t, response.Body.String(), "failed to post webhook")
+	assert.Contains(t, logs.String(), "Error sending to slack")
+	for _, token := range []string{"alpha-token", "beta-token", "gamma-token"} {
+		assert.NotContains(t, response.Body.String(), token)
+		assert.NotContains(t, logs.String(), token)
+	}
 }
