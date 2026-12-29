@@ -1,0 +1,32 @@
+---
+name: Security
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gosec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: ".tool-versions"
+          cache: true
+      - name: Install gosec
+        # Pinned to a release, because a new release can report findings
+        # in unchanged code. Dependabot does not update this pin.
+        run: go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+      - name: Run gosec
+        run: gosec ./...
