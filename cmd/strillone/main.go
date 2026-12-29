@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/dnsimple/strillone/internal/config"
 	xhttp "github.com/dnsimple/strillone/internal/http"
@@ -27,9 +28,15 @@ func run() error {
 		return err
 	}
 
-	server := xhttp.NewServer(cfg.DNSimpleURL, cfg.SlackURL)
+	server := &http.Server{
+		Addr:        cfg.Addr(),
+		Handler:     xhttp.NewServer(cfg.DNSimpleURL, cfg.SlackURL),
+		ReadTimeout: 5 * time.Second,
+		// The handler answers only after Slack does.
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  2 * time.Minute,
+	}
 
-	addr := cfg.Addr()
-	slog.Info("WebServer listening", "addr", addr)
-	return http.ListenAndServe(addr, server)
+	slog.Info("WebServer listening", "addr", server.Addr)
+	return server.ListenAndServe()
 }
