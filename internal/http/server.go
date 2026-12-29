@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 
 const (
 	cacheTTL               = 300
+	maxBodySize            = 1 << 20 // 1 MiB, far above any DNSimple event.
 	HeaderProcessingStatus = "X-Processing-Status"
 )
 
@@ -65,10 +67,15 @@ func (s *Server) Slack(w http.ResponseWriter, r *http.Request) {
 	// The URL path contains the Slack token.
 	slog.Info("Received request", "http_method", r.Method)
 
-	data, err := io.ReadAll(r.Body)
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		slog.Warn("Error parsing body", logging.Err(err))
+		status := http.StatusBadRequest
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, "failed to read body", status)
+		slog.Warn("Error reading body", logging.Err(err))
 		return
 	}
 
@@ -98,7 +105,8 @@ func (s *Server) Slack(w http.ResponseWriter, r *http.Request) {
 	slackService := &service.SlackService{Token: slackToken, DNSimpleURL: s.dnsimpleURL, SlackURL: s.slackURL}
 	text, err := slackService.PostEvent(event)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		// The cause can have internal addresses: it goes only to the logs.
+		http.Error(w, "failed to post webhook", http.StatusInternalServerError)
 		level := slog.LevelError
 		if service.IsClientError(err) {
 			level = slog.LevelWarn
