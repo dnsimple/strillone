@@ -2,12 +2,15 @@ package http_test
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	appServer "github.com/dnsimple/strillone/internal/http"
 	"github.com/stretchr/testify/assert"
@@ -52,6 +55,67 @@ func TestSlack(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, response.Code)
 	assert.Equal(t, "[<https://app.dnsimple.com/a/1010/account|User>] example@example.com created the domain <https://app.dnsimple.com/a/1010/domains/example.com|example.com>\n", response.Body.String())
+}
+
+func TestSlackBodySize(t *testing.T) {
+	const limit = 1 << 20
+	payload := `{"data": {"domain": {"id": 1, "name": "example.com"}}, "actor": {"id": "1", "entity": "user", "pretty": "example@example.com"}, "account": {"id": 1010, "display": "User", "identifier": "user"}, "name": "domain.create", "api_version": "v2", "request_identifier": "096bfc29-2bf0-40c6-2222-f03b1f8521f1"}`
+
+	tests := []struct {
+		name string
+		size int
+		want int
+	}{
+		{"over the limit", limit + 1, http.StatusRequestEntityTooLarge},
+		{"at the limit", limit, http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := payload + strings.Repeat(" ", tt.size-len(payload))
+			request := httptest.NewRequest("POST", "/slack/1/-/-", strings.NewReader(body))
+			response := httptest.NewRecorder()
+
+			server.ServeHTTP(response, request)
+
+			assert.Equal(t, tt.want, response.Code)
+		})
+	}
+}
+
+func TestSlackErrorsHideTheCause(t *testing.T) {
+	slack := httptest.NewServer(http.NotFoundHandler())
+	slackURL := slack.URL
+	slack.Close()
+
+	payload := `{"data": {"domain": {"id": 1, "name": "example.com"}}, "actor": {"id": "1", "entity": "user", "pretty": "example@example.com"}, "account": {"id": 1010, "display": "User", "identifier": "user"}, "name": "domain.create", "api_version": "v2", "request_identifier": "096bfc29-2bf0-40c6-3333-f03b1f8521f1"}`
+
+	tests := []struct {
+		name     string
+		body     io.Reader
+		wantCode int
+		wantBody string
+		wantLog  string
+	}{
+		{"Slack is not reachable", strings.NewReader(payload), http.StatusInternalServerError, "failed to post webhook\n", "connection refused"},
+		{"body is not readable", iotest.ErrReader(errors.New("read tcp 192.0.2.1:4000: i/o timeout")), http.StatusBadRequest, "failed to read body\n", "192.0.2.1:4000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			defaultLogger := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(defaultLogger) })
+
+			request := httptest.NewRequest("POST", "/slack/1/2/3", tt.body)
+			response := httptest.NewRecorder()
+
+			appServer.NewServer("https://app.dnsimple.com", slackURL).ServeHTTP(response, request)
+
+			assert.Equal(t, tt.wantCode, response.Code)
+			assert.Equal(t, tt.wantBody, response.Body.String())
+			assert.Contains(t, logs.String(), tt.wantLog)
+		})
+	}
 }
 
 func TestSlackTwice(t *testing.T) {
@@ -119,11 +183,11 @@ func TestSlackErrorDoesNotExposeToken(t *testing.T) {
 		name     string
 		slackURL string
 		path     string
-		want     string
+		wantLog  string
 	}{
 		{"connection refused", closed.URL, "/slack/alpha-token/beta-token/gamma-token", "connection refused"},
-		{"malformed redirect", redirect.URL, "/slack/alpha-token/beta-token/gamma-token", "failed to post webhook\n"},
-		{"malformed token", closed.URL, "/slack/alpha-token/beta-token/%25zzgamma-token", "failed to post webhook\n"},
+		{"malformed redirect", redirect.URL, "/slack/alpha-token/beta-token/gamma-token", "failed to post webhook"},
+		{"malformed token", closed.URL, "/slack/alpha-token/beta-token/%25zzgamma-token", "failed to post webhook"},
 	}
 
 	for _, tt := range tests {
@@ -136,8 +200,9 @@ func TestSlackErrorDoesNotExposeToken(t *testing.T) {
 			appServer.NewServer("https://app.dnsimple.com", tt.slackURL).ServeHTTP(response, request)
 
 			assert.Equal(t, http.StatusInternalServerError, response.Code)
-			assert.Contains(t, response.Body.String(), tt.want)
+			assert.Equal(t, "failed to post webhook\n", response.Body.String())
 			assert.Contains(t, logs.String(), "Error sending to slack")
+			assert.Contains(t, logs.String(), tt.wantLog)
 			assertNoToken(t, response.Body.String(), logs.String())
 		})
 	}
