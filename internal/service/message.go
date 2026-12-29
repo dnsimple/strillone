@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/dnsimple/dnsimple-go/v9/dnsimple/webhook"
@@ -159,7 +160,7 @@ func Message(s MessagingService, e *webhook.Event, baseURL string) (text string)
 		}
 
 	case *webhook.WebhookEventData:
-		webhookDisplay := data.Webhook.URL
+		webhookDisplay := webhookDisplayName(data.Webhook.ID, data.Webhook.URL)
 		webhookLink := s.FormatLink(webhookDisplay, FmtURL(baseURL, "/a/%d/webhooks/%d", account.ID, data.Webhook.ID))
 		switch e.Name {
 		case "webhook.create":
@@ -219,4 +220,14 @@ func eventRequestID(e *webhook.Event) string {
 
 func FmtURL(baseURL, path string, a ...interface{}) string {
 	return fmt.Sprintf(baseURL+path, a...)
+}
+
+// webhookDisplayName returns the host of the webhook URL, or the webhook ID if
+// there is no host. The other parts of the URL can contain credentials.
+func webhookDisplayName(id int64, webhookURL string) string {
+	u, err := url.Parse(webhookURL)
+	if err != nil || u.Host == "" {
+		return fmt.Sprintf("%d", id)
+	}
+	return u.Host
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -96,11 +97,22 @@ func (s *SlackService) PostEvent(event *webhook.Event) (string, error) {
 	return text, nil
 }
 
-// redactURL removes the request URL from err, because the URL contains the Slack token.
+// redactURL returns an error that does not contain the request URL, because the
+// URL contains the Slack token. The cause can also contain the URL, for example
+// after an incorrect redirect. Thus only causes without a URL stay in the error.
 func redactURL(err error) error {
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return fmt.Errorf("failed to post webhook: %w", urlErr.Err)
+	if !errors.As(err, &urlErr) {
+		return err
 	}
-	return err
+
+	var opErr *net.OpError
+	switch {
+	case errors.As(urlErr.Err, &opErr):
+		return fmt.Errorf("failed to post webhook: %w", opErr)
+	case urlErr.Timeout():
+		return errors.New("failed to post webhook: timeout")
+	default:
+		return errors.New("failed to post webhook")
+	}
 }

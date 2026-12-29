@@ -81,27 +81,86 @@ func TestSlackTwice(t *testing.T) {
 	assert.Equal(t, "skipped;already-processed", responseDuplicate.Header().Get(appServer.HeaderProcessingStatus))
 }
 
-func TestSlackConnectionErrorDoesNotExposeToken(t *testing.T) {
-	slack := httptest.NewServer(http.NotFoundHandler())
-	slackURL := slack.URL
-	slack.Close()
+func TestGetWebhookURLDoesNotExposeToken(t *testing.T) {
+	logs := captureLogs(t)
+	request := httptest.NewRequest("GET", "/slack/alpha-token/beta-token/gamma-token", nil)
+	response := httptest.NewRecorder()
+
+	server.ServeHTTP(response, request)
+
+	assert.Equal(t, http.StatusMethodNotAllowed, response.Code)
+	assertNoToken(t, response.Body.String(), logs.String())
+}
+
+func TestGetRootAndUnknownPath(t *testing.T) {
+	for path, want := range map[string]int{
+		"/":        http.StatusOK,
+		"/unknown": http.StatusNotFound,
+	} {
+		response := httptest.NewRecorder()
+
+		server.ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+
+		assert.Equal(t, want, response.Code, path)
+	}
+}
+
+func TestSlackErrorDoesNotExposeToken(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://example.com:port"+r.URL.Path)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+
+	tests := []struct {
+		name     string
+		slackURL string
+		path     string
+		want     string
+	}{
+		{"connection refused", closed.URL, "/slack/alpha-token/beta-token/gamma-token", "connection refused"},
+		{"malformed redirect", redirect.URL, "/slack/alpha-token/beta-token/gamma-token", "failed to post webhook\n"},
+		{"malformed token", closed.URL, "/slack/alpha-token/beta-token/%25zzgamma-token", "failed to post webhook\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			payload := `{"data": {"domain": {"id": 1, "name": "example.com"}}, "actor": {"id": "1", "entity": "user", "pretty": "example@example.com"}, "account": {"id": 1010, "display": "User", "identifier": "user"}, "name": "domain.create", "api_version": "v2", "request_identifier": "096bfc29-2bf0-40c6-1111-f03b1f8521f1"}`
+			request := httptest.NewRequest("POST", tt.path, strings.NewReader(payload))
+			response := httptest.NewRecorder()
+
+			appServer.NewServer("https://app.dnsimple.com", tt.slackURL).ServeHTTP(response, request)
+
+			assert.Equal(t, http.StatusInternalServerError, response.Code)
+			assert.Contains(t, response.Body.String(), tt.want)
+			assert.Contains(t, logs.String(), "Error sending to slack")
+			assertNoToken(t, response.Body.String(), logs.String())
+		})
+	}
+}
+
+// captureLogs sends the logs of all levels to the returned buffer until the test ends.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
 
 	var logs bytes.Buffer
 	defaultLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(defaultLogger) })
 
-	payload := `{"data": {"domain": {"id": 1, "name": "example.com"}}, "actor": {"id": "1", "entity": "user", "pretty": "example@example.com"}, "account": {"id": 1010, "display": "User", "identifier": "user"}, "name": "domain.create", "api_version": "v2", "request_identifier": "096bfc29-2bf0-40c6-1111-f03b1f8521f1"}`
-	request := httptest.NewRequest("POST", "/slack/alpha-token/beta-token/gamma-token", strings.NewReader(payload))
-	response := httptest.NewRecorder()
+	return &logs
+}
 
-	appServer.NewServer("https://app.dnsimple.com", slackURL).ServeHTTP(response, request)
+func assertNoToken(t *testing.T, outputs ...string) {
+	t.Helper()
 
-	assert.Equal(t, http.StatusInternalServerError, response.Code)
-	assert.Contains(t, response.Body.String(), "failed to post webhook")
-	assert.Contains(t, logs.String(), "Error sending to slack")
-	for _, token := range []string{"alpha-token", "beta-token", "gamma-token"} {
-		assert.NotContains(t, response.Body.String(), token)
-		assert.NotContains(t, logs.String(), token)
+	for _, output := range outputs {
+		for _, token := range []string{"alpha-token", "beta-token", "gamma-token", "%zz"} {
+			assert.NotContains(t, output, token)
+		}
 	}
 }
