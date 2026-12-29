@@ -2,7 +2,7 @@
 # The Go version tracks .tool-versions and go.mod. Pinned by digest as well as
 # tag, so a rebuild of the same commit gets the same base images. Dependabot
 # moves the digests (and Go patch releases) forward.
-FROM golang:1.27.2-trixie@sha256:47667934874913a449b96faa7ef4777fa285d9ec29126ee80ed61c45b7cccf0e AS build
+FROM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download && go mod verify
